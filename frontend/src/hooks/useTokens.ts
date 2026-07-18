@@ -24,10 +24,23 @@ export function _clearCache() {
 // ── Paginated token fetcher ────────────────────────────────────────────────────
 //
 // The contract's `get_tokens_by_creator(env, creator, offset, limit)` view
-// function caps responses at MAX_TOKENS_BY_CREATOR_PAGE per call to avoid
-// exceeding Stellar ledger entry size limits on mainnet. This helper
-// iterates the contract page-by-page until the returned slice is shorter
-// than the requested page size (which signals end-of-data).
+// function caps responses at MAX_TOKENS_BY_CREATOR_PAGE (50) per call to
+// avoid exceeding Stellar ledger entry size limits on mainnet.
+//
+// Strategy:
+//  1. Fetch page 0 (offset=0).  If it returns fewer than pageSize items, we
+//     are done — no concurrent work needed.
+//  2. If page 0 is full we request the factory state to get `tokenCount` as
+//     an upper bound, then issue all remaining page requests *concurrently*,
+//     capped at CONCURRENCY_LIMIT simultaneous in-flight requests.
+//  3. Pages are collected in offset order; we stop accumulating once any page
+//     returns fewer items than pageSize (end-of-data sentinel).
+//
+// Latency model: O(ceil(N/pageSize) / CONCURRENCY_LIMIT) round-trips instead
+// of the previous O(N/pageSize) sequential round-trips.
+
+/** Maximum simultaneous getTokensByCreator requests in the concurrent batch. */
+export const CONCURRENT_PAGE_LIMIT = 5
 
 async function fetchAllTokensByCreator(creator: string): Promise<TokenInfo[]> {
   if (!STELLAR_CONFIG.factoryContractId) {
@@ -36,18 +49,68 @@ async function fetchAllTokensByCreator(creator: string): Promise<TokenInfo[]> {
 
   // Mirror the contract's per-page cap so successive calls advance correctly.
   const pageSize = 50
-  const collected: TokenInfo[] = []
-  let offset = 0
-  // Hard upper bound to prevent infinite loops if the contract ever returns
-  // a "full" page beyond the actual total (defensive only — contract
-  // guarantees it returns < limit when the offset reaches the end).
-  const maxPages = 10_000
 
-  for (let page = 0; page < maxPages; page++) {
-    const slice = await stellarService.getTokensByCreator(creator, offset, pageSize)
-    collected.push(...slice)
-    if (slice.length < pageSize) break
-    offset += slice.length
+  // ── Page 0 (sequential probe) ──────────────────────────────────────────────
+  const firstPage = await stellarService.getTokensByCreator(creator, 0, pageSize)
+
+  // Short first page → creator has ≤ pageSize tokens; we're done already.
+  if (firstPage.length < pageSize) {
+    return firstPage
+  }
+
+  // ── Determine upper bound for remaining pages ──────────────────────────────
+  // Use the factory's global tokenCount as a loose upper bound. The creator
+  // cannot have more tokens than the factory has deployed in total.
+  let totalBound = pageSize * 10_000 // defensive fallback
+  try {
+    const state = await stellarService.getFactoryState()
+    if (state.tokenCount > 0) {
+      totalBound = state.tokenCount
+    }
+  } catch {
+    // If getFactoryState fails, fall back to the defensive bound and proceed.
+  }
+
+  // Compute remaining offsets: page 0 is already done, start from pageSize.
+  const remainingOffsets: number[] = []
+  for (let offset = pageSize; offset < totalBound; offset += pageSize) {
+    remainingOffsets.push(offset)
+  }
+
+  // ── Concurrent fetch with capped concurrency ───────────────────────────────
+  // Fetch `CONCURRENT_PAGE_LIMIT` pages at a time. We stop early as soon as
+  // any batch contains a short (terminal) page so we don't over-fetch.
+
+  // Results indexed by page position so we can maintain order.
+  const pagesMap = new Map<number, TokenInfo[]>()
+  pagesMap.set(0, firstPage)
+
+  let earlyTermination = false
+
+  for (let i = 0; i < remainingOffsets.length && !earlyTermination; i += CONCURRENT_PAGE_LIMIT) {
+    const batch = remainingOffsets.slice(i, i + CONCURRENT_PAGE_LIMIT)
+
+    const batchResults = await Promise.all(
+      batch.map((offset) => stellarService.getTokensByCreator(creator, offset, pageSize)),
+    )
+
+    for (let j = 0; j < batch.length; j++) {
+      const offset = batch[j]!
+      const page = batchResults[j]!
+      pagesMap.set(offset, page)
+      if (page.length < pageSize) {
+        // This page is the last one; discard any offsets beyond it.
+        earlyTermination = true
+        break
+      }
+    }
+  }
+
+  // Reassemble pages in ascending offset order.
+  const collected: TokenInfo[] = []
+  const sortedOffsets = [...pagesMap.keys()].sort((a, b) => a - b)
+  for (const offset of sortedOffsets) {
+    collected.push(...pagesMap.get(offset)!)
   }
 
   return collected
